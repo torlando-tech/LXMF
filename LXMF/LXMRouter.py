@@ -2339,7 +2339,21 @@ class LXMRouter:
             # Set ratchet ID to link ID if available
             if resource.link and hasattr(resource.link, "link_id"): ratchet_id = resource.link.link_id
             phy_stats = {"rssi": resource.link.rssi, "snr": resource.link.snr, "q": resource.link.q}
-            self.lxmf_delivery(resource.data.read(), resource.link.type, phy_stats=phy_stats, ratchet_id=ratchet_id, method=LXMessage.DIRECT)
+            data = resource.data.read() if hasattr(resource.data, "read") else resource.data
+            # Release the received file as soon as its bytes are in memory:
+            # delivery resources are never re-read, and on iOS every retained
+            # megabyte on disk is a megabyte of page cache the jetsam ceiling
+            # still has to share with the next transfer's working set.
+            try:
+                if hasattr(resource.data, "close"): resource.data.close()
+            except Exception:
+                pass
+            try:
+                if getattr(resource, "storagepath", None) and os.path.isfile(resource.storagepath):
+                    os.unlink(resource.storagepath)
+            except Exception:
+                pass
+            self.lxmf_delivery(data, resource.link.type, phy_stats=phy_stats, ratchet_id=ratchet_id, method=LXMessage.DIRECT)
 
     def delivery_remote_identified(self, link, identity):
         destination_hash = RNS.Destination.hash_from_name_and_identity("lxmf.delivery", identity)

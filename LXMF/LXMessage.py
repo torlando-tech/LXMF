@@ -4,6 +4,7 @@ import RNS.vendor.umsgpack as msgpack
 import os
 import time
 import base64
+import hashlib
 import multiprocessing
 
 import LXMF.LXStamper as LXStamper
@@ -767,23 +768,37 @@ class LXMessage:
 
     @staticmethod
     def unpack_from_bytes(lxmf_bytes, original_method = None):
+        header_length        = 2*LXMessage.DESTINATION_LENGTH+LXMessage.SIGNATURE_LENGTH
         destination_hash     = lxmf_bytes[:LXMessage.DESTINATION_LENGTH]
         source_hash          = lxmf_bytes[LXMessage.DESTINATION_LENGTH:2*LXMessage.DESTINATION_LENGTH]
-        signature            = lxmf_bytes[2*LXMessage.DESTINATION_LENGTH:2*LXMessage.DESTINATION_LENGTH+LXMessage.SIGNATURE_LENGTH]
-        packed_payload       = lxmf_bytes[2*LXMessage.DESTINATION_LENGTH+LXMessage.SIGNATURE_LENGTH:]
+        signature            = lxmf_bytes[2*LXMessage.DESTINATION_LENGTH:header_length]
+        # Unpack through a zero-copy view of the packed message. Slicing the
+        # payload out as bytes would materialize a full second copy of it —
+        # held simultaneously with the packed buffer and the unpacked
+        # attachment, that copy pushed the iOS network extension past its
+        # jetsam ceiling within one second of transfer completion.
+        packed_payload       = memoryview(lxmf_bytes)[header_length:]
         unpacked_payload     = msgpack.unpackb(packed_payload)
-        
+
         # Extract stamp from payload if included
         if len(unpacked_payload) > 4:
             stamp = unpacked_payload[4]
             unpacked_payload = unpacked_payload[:4]
-            packed_payload = msgpack.packb(unpacked_payload)
+            payload_bytes    = msgpack.packb(unpacked_payload)
         else:
             stamp = None
+            payload_bytes    = packed_payload
 
-        hashed_part          = b"" + destination_hash + source_hash + packed_payload
-        message_hash         = RNS.Identity.full_hash(hashed_part)
-        signed_part          = b"" + hashed_part + message_hash
+        # Hash incrementally over the component buffers instead of
+        # concatenating a full copy of the payload just to digest it.
+        hasher               = hashlib.sha256()
+        hasher.update(destination_hash)
+        hasher.update(source_hash)
+        hasher.update(payload_bytes)
+        message_hash         = hasher.digest()
+        # join() sizes the result once and copies each part once; chained +
+        # would copy the payload twice (once to append, once for the hash).
+        signed_part          = b"".join([destination_hash, source_hash, payload_bytes, message_hash])
         timestamp            = unpacked_payload[0]
         title_bytes          = unpacked_payload[1]
         content_bytes        = unpacked_payload[2]
