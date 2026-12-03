@@ -145,6 +145,7 @@ class LXMessage:
         self.hash                    = None
         self.transient_id            = None
         self.packed                  = None
+        self.packed_file_path      = None
         self.auto_compress           = True
         self.state                   = LXMessage.GENERATING
         self.method                  = LXMessage.UNKNOWN
@@ -886,7 +887,7 @@ class LXMessage:
             return None
 
     @staticmethod
-    def unpack_from_bytes(lxmf_bytes, original_method = None, metadata_only = False):
+    def unpack_from_bytes(lxmf_bytes, original_method = None, metadata_only = False, packed_file_path = None):
         header_length        = 2*LXMessage.DESTINATION_LENGTH+LXMessage.SIGNATURE_LENGTH
         destination_hash     = lxmf_bytes[:LXMessage.DESTINATION_LENGTH]
         source_hash          = lxmf_bytes[LXMessage.DESTINATION_LENGTH:2*LXMessage.DESTINATION_LENGTH]
@@ -960,6 +961,7 @@ class LXMessage:
         message.incoming    = True
         message.timestamp   = timestamp
         message.packed      = lxmf_bytes
+        message.packed_file_path = packed_file_path
         message.packed_size = len(lxmf_bytes)
         message.set_title_from_bytes(title_bytes)
         message.set_content_from_bytes(content_bytes)

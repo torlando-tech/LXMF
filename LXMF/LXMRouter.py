@@ -2176,9 +2176,9 @@ class LXMRouter:
     ### Message Routing & Delivery ########################
     #######################################################
 
-    def lxmf_delivery(self, lxmf_data, destination_type = None, phy_stats = None, ratchet_id = None, method = None, no_stamp_enforcement=False, allow_duplicate=False, receiving_interface = None, receiving_hops = None):
+    def lxmf_delivery(self, lxmf_data, destination_type = None, phy_stats = None, ratchet_id = None, method = None, no_stamp_enforcement=False, allow_duplicate=False, receiving_interface = None, receiving_hops = None, packed_file_path = None):
         try:
-            message = LXMessage.unpack_from_bytes(lxmf_data, metadata_only=self.lightweight_delivery)
+            message = LXMessage.unpack_from_bytes(lxmf_data, metadata_only=self.lightweight_delivery, packed_file_path=packed_file_path)
 
             if message.source_blackholed:
                 RNS.log(f"Dropping LXM from blackholed identity {message.source.identity}", RNS.LOG_DEBUG)
@@ -2384,7 +2384,7 @@ class LXMRouter:
                         if hasattr(resource.data, "close"): resource.data.close()
                     except Exception:
                         pass
-                    self.lxmf_delivery(data, resource.link.type, phy_stats=phy_stats, ratchet_id=ratchet_id, method=LXMessage.DIRECT)
+                    self.lxmf_delivery(data, resource.link.type, phy_stats=phy_stats, ratchet_id=ratchet_id, method=LXMessage.DIRECT, packed_file_path=(storagepath if _map is not None else None))
                 finally:
                     for _clover in (_map, _map_file):
                         try:
