@@ -218,6 +218,13 @@ class LXMRouter:
         # network extension's jetsam ceiling before the delivery callback drains
         # any of them.
         self.delivery_unpack_lock = threading.Lock()
+        # When True, inbound messages are unpacked with LXMessage._light_scan:
+        # oversized field bins (attachments) are skipped rather than
+        # materialized, bounding completion memory by the message metadata
+        # instead of the attachment size. The iOS network extension sets this;
+        # the full bytes are persisted separately (file-backed store) so the
+        # app can still decode attachments on demand.
+        self.lightweight_delivery = False
         self.exit_handler_running = False
 
         for destination_type in self.REQUIRED_DESTINATION_TYPES:
@@ -2171,7 +2178,7 @@ class LXMRouter:
 
     def lxmf_delivery(self, lxmf_data, destination_type = None, phy_stats = None, ratchet_id = None, method = None, no_stamp_enforcement=False, allow_duplicate=False, receiving_interface = None, receiving_hops = None):
         try:
-            message = LXMessage.unpack_from_bytes(lxmf_data)
+            message = LXMessage.unpack_from_bytes(lxmf_data, metadata_only=self.lightweight_delivery)
 
             if message.source_blackholed:
                 RNS.log(f"Dropping LXM from blackholed identity {message.source.identity}", RNS.LOG_DEBUG)

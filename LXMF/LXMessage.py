@@ -4,6 +4,7 @@ import RNS.vendor.umsgpack as msgpack
 import os
 import time
 import base64
+import struct
 import hashlib
 import multiprocessing
 
@@ -766,8 +767,126 @@ class LXMessage:
         else:
             raise TypeError("Attempt to represent LXM with non-paper delivery method as QR-code")
 
+    # Bins larger than this are skipped (returned as empty bytes) by the
+    # lightweight receive scan. Attachment payloads are the only LXMF values
+    # that reach this size, and the iOS network extension must unpack inbound
+    # messages without materializing them: a 20 MB attachment materialized by
+    # msgpack, on top of the signature-verification join, doubled the resource
+    # size in anonymous memory and blew the jetsam ceiling at completion.
+    LIGHT_SCAN_MAX_BIN = 65_536
+
     @staticmethod
-    def unpack_from_bytes(lxmf_bytes, original_method = None):
+    def _scan_len(buf, i):
+        # bin8/16/32 and str8/16/32 share the (tag, length) prefix layout.
+        c = buf[i]
+        if c in (0xC4, 0xD9): return buf[i+1], i + 2
+        if c in (0xC5, 0xDA): return int.from_bytes(buf[i+1:i+3], "big"), i + 3
+        return int.from_bytes(buf[i+1:i+5], "big"), i + 5
+
+    @staticmethod
+    def _scan_str(buf, i, n, max_bin):
+        if max_bin is not None and n > max_bin:
+            return b"", i + n
+        return bytes(buf[i:i+n]), i + n
+
+    @staticmethod
+    def _scan_array(buf, i, n, max_bin):
+        out = []
+        for _ in range(n):
+            v, i = LXMessage._scan_item(buf, i, max_bin)
+            out.append(v)
+        return out, i
+
+    @staticmethod
+    def _scan_map(buf, i, n, max_bin):
+        out = {}
+        for _ in range(n):
+            k, i = LXMessage._scan_item(buf, i, None)
+            v, i = LXMessage._scan_item(buf, i, max_bin)
+            out[k] = v
+        return out, i
+
+    @staticmethod
+    def _scan_item(buf, i, max_bin):
+        """Parse one msgpack object at offset i. Returns (value, next_offset).
+        Byte strings longer than max_bin are skipped without copying and
+        reported as b"" (max_bin None copies everything). Mirrors umsgpack's
+        raw unpacking: str and bin both yield bytes."""
+        c = buf[i]
+        if c <= 0x7F: return c, i + 1
+        if c >= 0xE0: return c - 0x100, i + 1
+        if c <= 0x8F: return LXMessage._scan_map(buf, i + 1, c & 0x0F, max_bin)
+        if c <= 0x9F: return LXMessage._scan_array(buf, i + 1, c & 0x0F, max_bin)
+        if c <= 0xBF: return LXMessage._scan_str(buf, i + 1, c & 0x1F, max_bin)
+        if c in (0xA0,): return b"", i + 1  # unreachable (covered above)
+        if c in (0xCC, 0xCD, 0xCE, 0xCF):
+            n = (1, 2, 4, 8)[c - 0xCC]
+            return int.from_bytes(buf[i+1:i+1+n], "big"), i + 1 + n
+        if c in (0xD0, 0xD1, 0xD2, 0xD3):
+            n = (1, 2, 4, 8)[c - 0xD0]
+            return int.from_bytes(buf[i+1:i+1+n], "big", signed=True), i + 1 + n
+        if c == 0xCA: return struct.unpack(">f", bytes(buf[i+1:i+5]))[0], i + 5
+        if c == 0xCB: return struct.unpack(">d", bytes(buf[i+1:i+9]))[0], i + 9
+        if c in (0xC4, 0xC5, 0xC6):
+            n, o = LXMessage._scan_len(buf, i)
+            if max_bin is not None and n > max_bin: return b"", o + n
+            return bytes(buf[o:o+n]), o + n
+        if c in (0xD9, 0xDA, 0xDB):
+            n, o = LXMessage._scan_len(buf, i)
+            if max_bin is not None and n > max_bin: return b"", o + n
+            return bytes(buf[o:o+n]), o + n
+        if c == 0xC0: return None, i + 1
+        if c == 0xC2: return False, i + 1
+        if c == 0xC3: return True, i + 1
+        if c == 0xDC: return LXMessage._scan_array(buf, i + 2, int.from_bytes(buf[i+1:i+3], "big"), max_bin)
+        if c == 0xDD: return LXMessage._scan_array(buf, i + 5, int.from_bytes(buf[i+1:i+5], "big"), max_bin)
+        if c == 0xDE: return LXMessage._scan_map(buf, i + 2, int.from_bytes(buf[i+1:i+3], "big"), max_bin)
+        if c == 0xDF: return LXMessage._scan_map(buf, i + 5, int.from_bytes(buf[i+1:i+5], "big"), max_bin)
+        raise ValueError(f"unsupported msgpack type byte: {c:#04x}")
+
+    @staticmethod
+    def _light_scan(packed_payload):
+        """Metadata-only unpack of an LXMF payload: timestamp, title, content
+        and fields, with oversized bins skipped, plus the buffer parts whose
+        concatenation is the stamp-free payload (for hashing/verification)
+        without materializing a re-encoded copy.
+
+        Returns (values, stamp, parts) or None if anything looks malformed -
+        callers must fall back to the full msgpack unpack.
+
+        The stamp-free payload is reproduced by splicing the array header
+        (5 -> 4 elements) rather than unpack+repack: umsgpack re-encodes each
+        value deterministically, so the original element bytes are byte-identical
+        to what the sender hashed, and the splice keeps verification O(window)
+        instead of O(payload) extra allocations."""
+        try:
+            c = packed_payload[0]
+            if 0x90 <= c <= 0x9F: count, hdr = c & 0x0F, 1
+            elif c == 0xDC: count, hdr = int.from_bytes(packed_payload[1:3], "big"), 3
+            elif c == 0xDD: count, hdr = int.from_bytes(packed_payload[1:5], "big"), 5
+            else: return None
+            if count < 4: return None
+            i = hdr
+            values = []
+            end_of_fields = None
+            for idx in range(count):
+                if idx < 3:   mb = None
+                elif idx == 3: mb = LXMessage.LIGHT_SCAN_MAX_BIN
+                else:          mb = None  # stamp is small
+                v, i = LXMessage._scan_item(packed_payload, i, mb)
+                values.append(v)
+                if idx == 3: end_of_fields = i
+            if count > 4:
+                parts = [b"\x94", packed_payload[hdr:end_of_fields]]
+            else:
+                parts = [packed_payload]
+            stamp = values[4] if count > 4 else None
+            return values[:4], stamp, parts
+        except Exception:
+            return None
+
+    @staticmethod
+    def unpack_from_bytes(lxmf_bytes, original_method = None, metadata_only = False):
         header_length        = 2*LXMessage.DESTINATION_LENGTH+LXMessage.SIGNATURE_LENGTH
         destination_hash     = lxmf_bytes[:LXMessage.DESTINATION_LENGTH]
         source_hash          = lxmf_bytes[LXMessage.DESTINATION_LENGTH:2*LXMessage.DESTINATION_LENGTH]
@@ -778,27 +897,35 @@ class LXMessage:
         # attachment, that copy pushed the iOS network extension past its
         # jetsam ceiling within one second of transfer completion.
         packed_payload       = memoryview(lxmf_bytes)[header_length:]
-        unpacked_payload     = msgpack.unpackb(packed_payload)
 
-        # Extract stamp from payload if included
-        if len(unpacked_payload) > 4:
-            stamp = unpacked_payload[4]
-            unpacked_payload = unpacked_payload[:4]
-            payload_bytes    = msgpack.packb(unpacked_payload)
+        unpacked_payload     = None
+        if metadata_only:
+            unpacked_payload = LXMessage._light_scan(packed_payload)
+
+        if unpacked_payload is not None:
+            unpacked_payload, stamp, payload_parts = unpacked_payload
         else:
-            stamp = None
-            payload_bytes    = packed_payload
+            unpacked_payload     = msgpack.unpackb(packed_payload)
+            # Extract stamp from payload if included
+            if len(unpacked_payload) > 4:
+                stamp = unpacked_payload[4]
+                unpacked_payload = unpacked_payload[:4]
+                payload_parts    = [msgpack.packb(unpacked_payload)]
+            else:
+                stamp = None
+                payload_parts    = [packed_payload]
 
         # Hash incrementally over the component buffers instead of
         # concatenating a full copy of the payload just to digest it.
         hasher               = hashlib.sha256()
         hasher.update(destination_hash)
         hasher.update(source_hash)
-        hasher.update(payload_bytes)
+        for part in payload_parts:
+            hasher.update(part)
         message_hash         = hasher.digest()
         # join() sizes the result once and copies each part once; chained +
         # would copy the payload twice (once to append, once for the hash).
-        signed_part          = b"".join([destination_hash, source_hash, payload_bytes, message_hash])
+        signed_part          = b"".join([destination_hash, source_hash] + payload_parts + [message_hash])
         timestamp            = unpacked_payload[0]
         title_bytes          = unpacked_payload[1]
         content_bytes        = unpacked_payload[2]
