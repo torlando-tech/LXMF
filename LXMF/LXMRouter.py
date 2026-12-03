@@ -211,6 +211,13 @@ class LXMRouter:
         self.accepted_offer_links_lock = threading.Lock()
         self.sequential_validation_lock = threading.Lock()
         self.incoming_delivery_resource_lock = threading.Lock()
+        # Serializes read+unpack+queue of concluded delivery resources: several
+        # large messages completing within the same second would otherwise each
+        # hold a full packed buffer and unpacked attachment simultaneously,
+        # multiplying their footprint by the backlog size and blowing the iOS
+        # network extension's jetsam ceiling before the delivery callback drains
+        # any of them.
+        self.delivery_unpack_lock = threading.Lock()
         self.exit_handler_running = False
 
         for destination_type in self.REQUIRED_DESTINATION_TYPES:
@@ -2339,21 +2346,22 @@ class LXMRouter:
             # Set ratchet ID to link ID if available
             if resource.link and hasattr(resource.link, "link_id"): ratchet_id = resource.link.link_id
             phy_stats = {"rssi": resource.link.rssi, "snr": resource.link.snr, "q": resource.link.q}
-            data = resource.data.read() if hasattr(resource.data, "read") else resource.data
-            # Release the received file as soon as its bytes are in memory:
-            # delivery resources are never re-read, and on iOS every retained
-            # megabyte on disk is a megabyte of page cache the jetsam ceiling
-            # still has to share with the next transfer's working set.
-            try:
-                if hasattr(resource.data, "close"): resource.data.close()
-            except Exception:
-                pass
-            try:
-                if getattr(resource, "storagepath", None) and os.path.isfile(resource.storagepath):
-                    os.unlink(resource.storagepath)
-            except Exception:
-                pass
-            self.lxmf_delivery(data, resource.link.type, phy_stats=phy_stats, ratchet_id=ratchet_id, method=LXMessage.DIRECT)
+            with self.delivery_unpack_lock:
+                data = resource.data.read() if hasattr(resource.data, "read") else resource.data
+                # Release the received file as soon as its bytes are in memory:
+                # delivery resources are never re-read, and on iOS every retained
+                # megabyte on disk is a megabyte of page cache the jetsam ceiling
+                # still has to share with the next transfer's working set.
+                try:
+                    if hasattr(resource.data, "close"): resource.data.close()
+                except Exception:
+                    pass
+                try:
+                    if getattr(resource, "storagepath", None) and os.path.isfile(resource.storagepath):
+                        os.unlink(resource.storagepath)
+                except Exception:
+                    pass
+                self.lxmf_delivery(data, resource.link.type, phy_stats=phy_stats, ratchet_id=ratchet_id, method=LXMessage.DIRECT)
 
     def delivery_remote_identified(self, link, identity):
         destination_hash = RNS.Destination.hash_from_name_and_identity("lxmf.delivery", identity)
@@ -2881,16 +2889,21 @@ class LXMRouter:
 
                     if destination_hash in self.delivery_destinations:
                         delivery_destination = self.delivery_destinations[destination_hash]
-                        encrypted_lxmf_data = lxmf_data[LXMessage.DESTINATION_LENGTH:]
-                        decrypted_lxmf_data = delivery_destination.decrypt(encrypted_lxmf_data)
-                        if decrypted_lxmf_data != None:
-                            delivery_data = lxmf_data[:LXMessage.DESTINATION_LENGTH]+decrypted_lxmf_data
-                            self.lxmf_delivery(delivery_data, delivery_destination.type, ratchet_id=delivery_destination.latest_ratchet_id, method=LXMessage.PROPAGATED, no_stamp_enforcement=no_stamp_enforcement, allow_duplicate=allow_duplicate)
-                            # TODO: Remove legacy handling after transition
-                            if self.store != None: self.store.mark_locally_delivered(transient_id, time.time())
-                            else:
-                                with self.delivered_transient_ids_lock: self.locally_delivered_transient_ids[transient_id] = time.time()
-                            if signal_local_delivery != None: return signal_local_delivery
+                        # Same serialization as direct deliveries: propagated
+                        # backlog messages fetched within the same second must
+                        # not each hold decrypt + packed + unpacked copies at
+                        # once (see delivery_unpack_lock).
+                        with self.delivery_unpack_lock:
+                            encrypted_lxmf_data = lxmf_data[LXMessage.DESTINATION_LENGTH:]
+                            decrypted_lxmf_data = delivery_destination.decrypt(encrypted_lxmf_data)
+                            if decrypted_lxmf_data != None:
+                                delivery_data = lxmf_data[:LXMessage.DESTINATION_LENGTH]+decrypted_lxmf_data
+                                self.lxmf_delivery(delivery_data, delivery_destination.type, ratchet_id=delivery_destination.latest_ratchet_id, method=LXMessage.PROPAGATED, no_stamp_enforcement=no_stamp_enforcement, allow_duplicate=allow_duplicate)
+                                # TODO: Remove legacy handling after transition
+                                if self.store != None: self.store.mark_locally_delivered(transient_id, time.time())
+                                else:
+                                    with self.delivered_transient_ids_lock: self.locally_delivered_transient_ids[transient_id] = time.time()
+                                if signal_local_delivery != None: return signal_local_delivery
                     else:
                         if self.propagation_node:
                             if not stamp_value: return # TODO: This is edge-case handling for stamp-less paper messages being
