@@ -2347,21 +2347,48 @@ class LXMRouter:
             if resource.link and hasattr(resource.link, "link_id"): ratchet_id = resource.link.link_id
             phy_stats = {"rssi": resource.link.rssi, "snr": resource.link.snr, "q": resource.link.q}
             with self.delivery_unpack_lock:
-                data = resource.data.read() if hasattr(resource.data, "read") else resource.data
-                # Release the received file as soon as its bytes are in memory:
-                # delivery resources are never re-read, and on iOS every retained
-                # megabyte on disk is a megabyte of page cache the jetsam ceiling
-                # still has to share with the next transfer's working set.
+                data = None
+                _map = None
+                _map_file = None
+                storagepath = getattr(resource, "storagepath", None)
                 try:
-                    if hasattr(resource.data, "close"): resource.data.close()
-                except Exception:
-                    pass
-                try:
-                    if getattr(resource, "storagepath", None) and os.path.isfile(resource.storagepath):
-                        os.unlink(resource.storagepath)
-                except Exception:
-                    pass
-                self.lxmf_delivery(data, resource.link.type, phy_stats=phy_stats, ratchet_id=ratchet_id, method=LXMessage.DIRECT)
+                    # Prefer mapping the streamed file over reading it: the
+                    # packed buffer then stays evictable file-backed memory
+                    # instead of dirty heap, so unpack + the store bind never
+                    # hold a second full copy of a multi-megabyte resource
+                    # against the iOS network extension's jetsam ceiling.
+                    if storagepath and os.path.isfile(storagepath) and hasattr(resource.data, "fileno"):
+                        try:
+                            import mmap as _mmap
+                            _map_file = open(storagepath, "rb")
+                            _map = _mmap.mmap(_map_file.fileno(), 0, access=_mmap.ACCESS_READ)
+                            data = _map
+                        except Exception:
+                            _map = None
+                            _map_file = None
+                            data = None
+                    if data is None:
+                        data = resource.data.read() if hasattr(resource.data, "read") else resource.data
+                    # Release the received file as soon as its bytes are mapped
+                    # or in memory: delivery resources are never re-read, and on
+                    # iOS every retained megabyte on disk is a megabyte of page
+                    # cache the jetsam ceiling shares with the next transfer.
+                    try:
+                        if hasattr(resource.data, "close"): resource.data.close()
+                    except Exception:
+                        pass
+                    self.lxmf_delivery(data, resource.link.type, phy_stats=phy_stats, ratchet_id=ratchet_id, method=LXMessage.DIRECT)
+                finally:
+                    for _clover in (_map, _map_file):
+                        try:
+                            if _clover is not None: _clover.close()
+                        except Exception:
+                            pass
+                    try:
+                        if storagepath and os.path.isfile(storagepath):
+                            os.unlink(storagepath)
+                    except Exception:
+                        pass
 
     def delivery_remote_identified(self, link, identity):
         destination_hash = RNS.Destination.hash_from_name_and_identity("lxmf.delivery", identity)
