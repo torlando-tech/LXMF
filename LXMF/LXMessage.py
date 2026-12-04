@@ -11,6 +11,7 @@ import multiprocessing
 import LXMF.LXStamper as LXStamper
 from .LXMF import APP_NAME, compression_support_from_app_data
 from threading import Lock
+from itertools import chain
 
 
 class LXMessage:
@@ -776,6 +777,12 @@ class LXMessage:
     # size in anonymous memory and blew the jetsam ceiling at completion.
     LIGHT_SCAN_MAX_BIN = 65_536
 
+    # Payloads larger than this on the metadata-only path verify their
+    # signature from chunks (Identity.validate_streaming) instead of
+    # joining into one buffer: the join is a full payload-sized copy,
+    # which the memory-constrained receiver cannot afford.
+    STREAMING_VALIDATE_THRESHOLD = 1_048_576
+
     @staticmethod
     def _scan_len(buf, i):
         # bin8/16/32 and str8/16/32 share the (tag, length) prefix layout.
@@ -926,7 +933,17 @@ class LXMessage:
         message_hash         = hasher.digest()
         # join() sizes the result once and copies each part once; chained +
         # would copy the payload twice (once to append, once for the hash).
-        signed_part          = b"".join([destination_hash, source_hash] + payload_parts + [message_hash])
+        # On the metadata-only path the join is exactly the payload-sized
+        # copy the receiver cannot afford, so large light-path payloads are
+        # verified from their chunks instead (validate_streaming).
+        payload_size = sum(len(part) for part in payload_parts)
+        stream_validate = (
+            metadata_only and payload_size > LXMessage.STREAMING_VALIDATE_THRESHOLD
+        )
+        signed_part = (
+            None if stream_validate
+            else b"".join([destination_hash, source_hash] + payload_parts + [message_hash])
+        )
         timestamp            = unpacked_payload[0]
         title_bytes          = unpacked_payload[1]
         content_bytes        = unpacked_payload[2]
@@ -972,7 +989,14 @@ class LXMessage:
 
         try:
             if source:
-                if source.identity.validate(signature, signed_part):
+                if stream_validate:
+                    validated = source.identity.validate_streaming(
+                        signature,
+                        chain((destination_hash, source_hash), payload_parts, (message_hash,)),
+                    )
+                else:
+                    validated = source.identity.validate(signature, signed_part)
+                if validated:
                     message.signature_validated = True
                 else:
                     message.signature_validated = False
