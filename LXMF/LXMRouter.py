@@ -2178,7 +2178,7 @@ class LXMRouter:
 
     def lxmf_delivery(self, lxmf_data, destination_type = None, phy_stats = None, ratchet_id = None, method = None, no_stamp_enforcement=False, allow_duplicate=False, receiving_interface = None, receiving_hops = None, packed_file_path = None):
         try:
-            message = LXMessage.unpack_from_bytes(lxmf_data, metadata_only=self.lightweight_delivery, packed_file_path=packed_file_path)
+            message = LXMessage.unpack_from_bytes(lxmf_data, metadata_only=getattr(self, "lightweight_delivery", False), packed_file_path=packed_file_path)
 
             if message.source_blackholed:
                 RNS.log(f"Dropping LXM from blackholed identity {message.source.identity}", RNS.LOG_DEBUG)

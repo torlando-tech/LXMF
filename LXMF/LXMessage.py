@@ -913,7 +913,9 @@ class LXMessage:
         if unpacked_payload is not None:
             unpacked_payload, stamp, payload_parts = unpacked_payload
         else:
-            unpacked_payload     = msgpack.unpackb(packed_payload)
+            # umsgpack requires bytes/bytearray; the metadata-only path avoids
+            # this copy, while the full-unpack path must materialize the payload.
+            unpacked_payload     = msgpack.unpackb(bytes(packed_payload))
             # Extract stamp from payload if included
             if len(unpacked_payload) > 4:
                 stamp = unpacked_payload[4]

@@ -119,6 +119,19 @@ class ReceivingMetadataTests(unittest.TestCase):
         self.assertEqual(81, message.q)
         self.assertEqual(router_module.LXMessage.OPPORTUNISTIC, message.method)
 
+    def test_unpack_from_bytes_full_and_light_paths_accept_text_payload(self):
+        payload = RNS.vendor.umsgpack.packb(
+            [1234.5, b"title", b"message content", {}, b"stamp"]
+        )
+        wire_data = bytes(16) + bytes(16) + bytes(64) + payload
+        for metadata_only in (False, True):
+            message = router_module.LXMessage.unpack_from_bytes(
+                wire_data, metadata_only=metadata_only
+            )
+            self.assertEqual(b"title", message.title)
+            self.assertEqual(b"message content", message.content)
+            self.assertEqual(b"stamp", message.stamp)
+
 
 if __name__ == "__main__":
     unittest.main()
